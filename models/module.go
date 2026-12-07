@@ -438,14 +438,9 @@ func (s *windowsAutoupdateUpdater) uninstallExistingInstallation() error {
 	}
 
 	s.logger.Infof("uninstalling program(s) with registry key %s: %s", s.cfg.RegistryLookupKey, s.cfg.RegistryLookupValue)
-	keys := []string{
-		`SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`,
-		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
-	}
-
 	uninstallCount := 0
 	errors := []error{}
-	for _, key_name := range keys {
+	for _, key_name := range uninstallRegistryKeys {
 		k, err := registry.OpenKey(registry.LOCAL_MACHINE, key_name, registry.READ)
 		if err != nil {
 			s.logger.Debugf("error checking registry at %s: %v", key_name, err)
@@ -519,8 +514,61 @@ func (s *windowsAutoupdateUpdater) uninstallExistingInstallation() error {
 	return nil
 }
 
+// uninstallRegistryKeys are the HKLM keys Windows lists installed programs under.
+var uninstallRegistryKeys = []string{
+	`SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`,
+	`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
+}
+
+// snapshotInstalledPrograms maps each uninstall registry subkey to its DisplayName.
+func snapshotInstalledPrograms() map[string]string {
+	programs := map[string]string{}
+	for _, keyName := range uninstallRegistryKeys {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyName, registry.READ)
+		if err != nil {
+			continue
+		}
+		subkeys, err := k.ReadSubKeyNames(0)
+		_ = k.Close()
+		if err != nil {
+			continue
+		}
+		for _, subkey := range subkeys {
+			path := keyName + `\` + subkey
+			sk, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.READ)
+			if err != nil {
+				continue
+			}
+			name, _, err := sk.GetStringValue("DisplayName")
+			_ = sk.Close()
+			if err == nil && strings.TrimSpace(name) != "" {
+				programs[path] = name
+			}
+		}
+	}
+	return programs
+}
+
+// newlyInstalledPrograms returns the DisplayNames that are in after but were
+// not in before, either as a new subkey or as a changed DisplayName.
+func newlyInstalledPrograms(before, after map[string]string) []string {
+	var names []string
+	for path, name := range after {
+		if before[path] != name {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 func (s *windowsAutoupdateUpdater) installUpdate(installer string) error {
 	s.logger.Infof("installing update from %s", installer)
+
+	// Snapshot the installed programs so that afterwards we can report what the
+	// installer actually added. RegistryLookupValue names the program that was
+	// just uninstalled, not the new version.
+	before := snapshotInstalledPrograms()
 
 	if slices.Contains(s.cfg.InstallArgs, "/quiet") {
 		// Run the install in the background thread, using the Go exec command
@@ -549,7 +597,12 @@ func (s *windowsAutoupdateUpdater) installUpdate(installer string) error {
 			s.logger.Errorf("LaunchInActiveUserSession() installer failed: %v", err)
 			return err
 		}
-		s.logger.Infof("successfully installed %s", s.cfg.RegistryLookupValue)
+	}
+
+	if installed := newlyInstalledPrograms(before, snapshotInstalledPrograms()); len(installed) > 0 {
+		s.logger.Infof("successfully installed %s", strings.Join(installed, "; "))
+	} else {
+		s.logger.Infof("installer finished, but no new or changed program was found in the registry: %s", installer)
 	}
 	return nil
 }
